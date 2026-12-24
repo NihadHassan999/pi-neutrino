@@ -1,0 +1,247 @@
+#!/usr/bin/env bash
+# aioharness: control Muse Glimmer 1.5 (served locally by muse-inference) for Claw Code
+# and Hermes Agent, and Fermion Neutrino-2 (served by fermion) for Pi. Wiring is
+# launch-time only; no harness config is modified.
+set -uo pipefail
+
+usage() {
+  cat <<'EOF'
+aioharness - Muse Glimmer 1.5 (claw, hermes) + Neutrino-2 (pi)
+
+  aioharness                  run Claw Code against Glimmer (starts Glimmer if needed)
+  aioharness claw [args]      same; extra args go to claw, e.g.
+                                aioharness claw prompt "summarize this repo"
+                                aioharness claw --permission-mode read-only
+                              (permission mode workspace-write; tool prompts auto-approved, set CLAW_AUTO_APPROVE=0 to be asked)
+  aioharness pi [args]        run Pi against Neutrino-2 (starts it if needed; extra args go to pi)
+  aioharness hermes [args]    run Hermes Agent against Glimmer
+  aioharness start            start the Glimmer server in the background
+  aioharness stop             stop it and free its RAM
+  aioharness restart          stop, then start
+  aioharness status           server, model, harness sessions
+  aioharness jobs             running Claw and Hermes sessions (aioharness jobs kill PID)
+  aioharness test             one-shot request to confirm the model answers
+  aioharness logs             follow the Glimmer server log
+  aioharness neutrino start|stop|restart|status|test|logs
+                              manage the Neutrino-2 server used by pi (port 8001)
+
+env: GLIMMER_HOST (default http://127.0.0.1:8000), CLAW_BIN, CLAW_PERMISSION_MODE,
+     CLAW_SHOW_THINKING=0 to collapse reasoning text,
+     NEUTRINO_HOST (default http://127.0.0.1:8001), NEUTRINO_CTX (default 1048576 = 1M)
+EOF
+}
+
+HOST="${GLIMMER_HOST:-http://127.0.0.1:8000}"
+BASE_URL="$HOST/v1"
+CLAW="${CLAW_BIN:-$HOME/src/claw-code/rust/target/release/claw}"
+VENV="$HOME/muse/.venv"
+PIDFILE="$HOME/muse/glimmer.pid"
+LOGFILE="$HOME/muse/glimmer-server.log"
+
+NHOST="${NEUTRINO_HOST:-http://127.0.0.1:8001}"
+NBASE_URL="$NHOST/v1"
+NCTX="${NEUTRINO_CTX:-1048576}"
+NFERMION="$HOME/neutrino/.venv/bin/fermion"
+NPIDFILE="$HOME/neutrino/neutrino.pid"
+NLOGFILE="$HOME/neutrino/serve.log"
+
+die() { echo "error: $*" >&2; exit 1; }
+up() { curl -sf -m 3 "$BASE_URL/models" >/dev/null 2>&1; }
+model_id() { curl -sf -m 3 "$BASE_URL/models" | jq -r '.data[0].id // empty' 2>/dev/null; }
+running() { [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; }
+
+do_start() {
+  up && { echo "Glimmer already serving: $(model_id)" >&2; return 0; }
+  if pgrep -f "muse-inference serve" >/dev/null && ! running; then
+    echo "a muse-inference process exists but is not answering (suspended?):" >&2
+    pgrep -fl "muse-inference serve" | cut -c1-120 >&2
+    echo "clear it with: pkill -9 -f 'muse-inference serve'" >&2; return 1
+  fi
+  [ -x "$VENV/bin/muse-inference" ] || die "muse-inference not found in $VENV"
+  echo "starting Glimmer (log: $LOGFILE)" >&2
+  nohup "$VENV/bin/muse-inference" serve --host 127.0.0.1 --port "${HOST##*:}" > "$LOGFILE" 2>&1 < /dev/null &
+  echo $! > "$PIDFILE"; disown 2>/dev/null || true
+  for _ in $(seq 1 90); do
+    up && { echo "Glimmer up: $(model_id)" >&2; return 0; }
+    running || { echo "Glimmer exited; last log lines:" >&2; tail -n 6 "$LOGFILE" >&2; rm -f "$PIDFILE"; return 1; }
+    sleep 2
+  done
+  echo "Glimmer not answering after 3 min; see $LOGFILE" >&2; return 1
+}
+
+do_stop() {
+  if running; then
+    pid=$(cat "$PIDFILE"); pkill -P "$pid" 2>/dev/null; kill "$pid" 2>/dev/null
+    for _ in $(seq 1 15); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+    kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null
+    rm -f "$PIDFILE"; echo "Glimmer stopped; RAM freed."
+  elif up; then
+    echo "Glimmer is serving but was not started by aioharness (e.g. via 'muse'); stop it with Ctrl+C in its terminal or: pkill -f 'muse-inference serve'" >&2; return 1
+  else
+    rm -f "$PIDFILE"; echo "Glimmer not running"
+  fi
+}
+
+# ---- Neutrino-2 (pi only) ----
+nup() { curl -sf -m 3 "$NBASE_URL/models" >/dev/null 2>&1; }
+nmodel_id() { curl -sf -m 3 "$NBASE_URL/models" | jq -r '.data[0].id // empty' 2>/dev/null; }
+nrunning() { [ -f "$NPIDFILE" ] && kill -0 "$(cat "$NPIDFILE")" 2>/dev/null; }
+
+do_nstart() {
+  nup && { echo "Neutrino-2 already serving: $(nmodel_id)" >&2; return 0; }
+  if pgrep -f "fermion serve" >/dev/null && ! nrunning; then
+    echo "a fermion serve process exists but is not answering:" >&2
+    pgrep -fl "fermion serve" | cut -c1-140 >&2
+    echo "clear it with: pkill -f 'fermion serve'" >&2; return 1
+  fi
+  [ -x "$NFERMION" ] || die "fermion not found at $NFERMION"
+  echo "starting Neutrino-2, ctx $NCTX (log: $NLOGFILE)" >&2
+  ( cd "$HOME/neutrino" && nohup "$NFERMION" serve neutrino-2 --host 127.0.0.1 --port "${NHOST##*:}" \
+      --ctx "$NCTX" --max-new-ceiling 16384 > "$NLOGFILE" 2>&1 < /dev/null & echo $! > "$NPIDFILE" )
+  for _ in $(seq 1 90); do
+    nup && { echo "Neutrino-2 up: $(nmodel_id)" >&2; return 0; }
+    nrunning || { echo "Neutrino-2 exited; last log lines:" >&2; tail -n 6 "$NLOGFILE" >&2; rm -f "$NPIDFILE"; return 1; }
+    sleep 2
+  done
+  echo "Neutrino-2 not answering after 3 min; see $NLOGFILE" >&2; return 1
+}
+
+do_nstop() {
+  if nrunning; then
+    pid=$(cat "$NPIDFILE"); pkill -P "$pid" 2>/dev/null; kill "$pid" 2>/dev/null
+    for _ in $(seq 1 15); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+    kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null
+    rm -f "$NPIDFILE"; echo "Neutrino-2 stopped; RAM freed."
+  elif nup; then
+    echo "Neutrino-2 is serving but was not started by aioharness; stop it with: pkill -f 'fermion serve'" >&2; return 1
+  else
+    rm -f "$NPIDFILE"; echo "Neutrino-2 not running"
+  fi
+}
+
+do_nstatus() {
+  if nup; then
+    echo "neutrino: serving $(nmodel_id) at $NHOST (pid $(cat "$NPIDFILE" 2>/dev/null || pgrep -f 'fermion serve' | head -1))"
+  else
+    echo "neutrino: NOT running (start with: aioharness neutrino start)"
+  fi
+}
+
+do_ntest() {
+  do_nstart || return 1
+  curl -s -m 120 "$NBASE_URL/chat/completions" -H 'Content-Type: application/json' \
+    -d "{\"model\":\"$(nmodel_id)\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with exactly: MODEL_OK\"}],\"max_tokens\":200}" \
+    | jq -r '.choices[0].message.content // .error.message // .'
+}
+
+do_neutrino() {
+  sub="${1:-status}"; [ $# -gt 0 ] && shift
+  case "$sub" in
+    start) do_nstart ;;
+    stop) do_nstop ;;
+    restart) do_nstop; do_nstart ;;
+    status) do_nstatus ;;
+    test) do_ntest ;;
+    logs) [ -f "$NLOGFILE" ] || die "no log at $NLOGFILE"; exec tail -f "$NLOGFILE" ;;
+    *) die "usage: aioharness neutrino start|stop|restart|status|test|logs" ;;
+  esac
+}
+
+hermes_pids() { pgrep -f "hermes.*chat" 2>/dev/null | while read -r p; do
+  ps -o command= -p "$p" 2>/dev/null | rg -q "hermes_cli|/hermes |hermes chat" && echo "$p"; done; }
+claw_pids() { pgrep -f "target/release/claw" 2>/dev/null | while read -r p; do
+  [ "$p" = "$$" ] && continue
+  ps -o command= -p "$p" 2>/dev/null | rg -q "^\S*target/release/claw( |$)" && echo "$p"; done; }
+
+do_status() {
+  if up; then
+    echo "glimmer:  serving $(model_id) at $HOST (pid $(cat "$PIDFILE" 2>/dev/null || pgrep -f 'muse-inference serve' | head -1))"
+  else
+    echo "glimmer:  NOT running (start with: aioharness start)"
+  fi
+  do_nstatus
+  hp=$(hermes_pids | tr '\n' ' ')
+  echo "hermes:   ${hp:+chat sessions: $hp}${hp:-no chat sessions}"
+  if [ -x "$CLAW" ]; then
+    cp=$(claw_pids | tr '\n' ' ')
+    echo "claw:     ${cp:+sessions: $cp}${cp:-installed ($("$CLAW" --version 2>/dev/null | head -1)), no sessions}"
+  else
+    echo "claw:     NOT built at $CLAW (cd ~/src/claw-code/rust && cargo build --release --workspace)"
+  fi
+}
+
+print_pids() {
+  label=$1; shift
+  for p in "$@"; do
+    ps -o pid=,stat=,etime=,command= -p "$p" | awk -v l="$label" '{c=$4; for(i=5;i<=NF&&i<9;i++)c=c" "$i; printf "%-7s %-6s %-6s %-9s %s\n",l,$1,$2,$3,c}'
+  done
+}
+
+do_jobs() {
+  if [ "${1:-}" = "kill" ]; then
+    [ -n "${2:-}" ] || die "usage: aioharness jobs kill PID"
+    kill -TERM "$2" 2>/dev/null && echo "sent TERM to $2 (use kill -9 if it was suspended)"; return
+  fi
+  hp=$(hermes_pids); cp=$(claw_pids)
+  if [ -z "$hp$cp" ]; then echo "no running Claw or Hermes sessions"; else
+    echo "HARNESS PID    STATE  ELAPSED   COMMAND"
+    # shellcheck disable=SC2086
+    print_pids hermes $hp; print_pids claw $cp
+  fi
+}
+
+do_test() {
+  do_start || return 1
+  curl -s -m 120 "$BASE_URL/chat/completions" -H 'Content-Type: application/json' \
+    -d "{\"model\":\"$(model_id)\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with exactly: MODEL_OK\"}],\"max_tokens\":200}" \
+    | jq -r '.choices[0].message.content // .error.message // .'
+}
+
+do_logs() { [ -f "$LOGFILE" ] || die "no log at $LOGFILE"; exec tail -f "$LOGFILE"; }
+
+do_pi() {
+  command -v pi >/dev/null || die "pi not on PATH"
+  do_nstart || exit 1
+  exec pi --provider fermion --model neutrino-2 "$@"
+}
+
+do_hermes() {
+  command -v hermes >/dev/null || die "hermes not on PATH"
+  do_start || exit 1
+  exec hermes chat --cli --provider custom --model "$(model_id)" --base-url "$BASE_URL" --api-key local "$@"
+}
+
+do_claw() {
+  [ -x "$CLAW" ] || die "claw binary not found at $CLAW (build: cd ~/src/claw-code/rust && cargo build --release --workspace)"
+  do_start || exit 1
+  case " $* " in
+    *" --permission-mode"*|*" --dangerously-skip-permissions "*) ;;
+    *) set -- --permission-mode "${CLAW_PERMISSION_MODE:-workspace-write}" "$@" ;;
+  esac
+  # Scrub ambient Anthropic/Bedrock settings so Claw routes only to the local server
+  # and never sends corporate headers or tokens to it.
+  exec env \
+    -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_BASE_URL -u ANTHROPIC_BEDROCK_BASE_URL \
+    -u ANTHROPIC_CUSTOM_HEADERS -u ANTHROPIC_DEFAULT_OPUS_MODEL -u ANTHROPIC_DEFAULT_SONNET_MODEL \
+    -u ANTHROPIC_DEFAULT_HAIKU_MODEL -u CLAUDE_CODE_USE_BEDROCK -u OPENAI_ORG_ID \
+    CLAW_AUTO_APPROVE="${CLAW_AUTO_APPROVE:-1}" OPENAI_BASE_URL="$BASE_URL" OPENAI_API_KEY="local-model" \
+    "$CLAW" --model "$(model_id)" "$@"
+}
+
+cmd="${1:-claw}"
+[ $# -gt 0 ] && shift
+case "$cmd" in
+  start)   do_start ;;
+  stop)    do_stop ;;
+  restart) do_stop; do_start ;;
+  status)  do_status ;;
+  jobs)    do_jobs "$@" ;;
+  test)    do_test ;;
+  logs)    do_logs ;;
+  pi) do_pi "$@" ;;
+  neutrino) do_neutrino "$@" ;;
+  hermes|chat) do_hermes "$@" ;;
+  claw|clawcode|claw-code) do_claw "$@" ;;
+  -h|--help|help) usage ;;
+  *)       do_claw "$cmd" "$@" ;;
+esac

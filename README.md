@@ -1,10 +1,12 @@
 # pi + Muse Glimmer 1.5 setup
 
 Run [pi](https://github.com/earendil-works/pi-coding-agent) (the coding agent)
-against **Meta's Muse Glimmer 1.5 30B** locally, via
-[muse-inference](https://dev.meta.ai/products/muse-code) — no cloud model
-for the main agent. Images are handled by a separate free-tier vision model
-(see [Vision](#vision)).
+locally. **pi now runs on Fermion Neutrino-2 (1M context) with web search via
+native-kit** — see [Current setup](#current-setup-neutrino-2--native-kit).
+**Meta's Muse Glimmer 1.5 30B** (via
+[muse-inference](https://dev.meta.ai/products/muse-code)) still serves the
+Claw Code and Hermes harnesses, and its pi recipe is kept below. Images are
+handled by a separate free-tier vision model (see [Vision](#vision)).
 
 Verified on: macOS (Apple Silicon), pi **1.10.0**, muse-inference **0.1.0rc7**.
 
@@ -24,6 +26,33 @@ images ──▶ pi-visionizer ──▶ Google Gemini 3.1 Flash Lite (free tier
 
 The main model is text-only (`input: ["text"]`), so pi-visionizer describes
 images with Gemini and feeds the text back to glimmer.
+
+## Current setup: Neutrino-2 + native-kit
+
+`bin/aioharness` is the control script (install to `~/.local/bin/`):
+
+```bash
+aioharness pi            # starts Neutrino-2 if needed, then: pi --provider fermion --model neutrino-2
+aioharness neutrino start|stop|restart|status|test|logs
+aioharness claw|hermes   # still use Glimmer on :8000
+```
+
+- **Model:** Fermion Neutrino-2 (`fermion-research`, `~/neutrino/.venv`), served
+  on `127.0.0.1:8001` with `--ctx 1048576` (1M) and `--max-new-ceiling 16384`.
+  Provider is defined in `pi/agent/models.json` (`fermion/neutrino-2`).
+- **Speculative decoding is off** at 1M: Fermion auto-disables it above 131072
+  tokens. `--force-spec` is faster but gave nondeterministic output, so it is
+  not used.
+- **Web search:** `pi/agent/extensions/websearch.ts` adds `web_search`
+  (DuckDuckGo) and `web_fetch` (http/https only) tools backed by
+  [native-kit](https://github.com/danielwh2/native-kit)'s `bnk session` — a
+  hidden WebKit tab with an ephemeral profile (no logins). Build `bnk`
+  yourself (needs the Blood compiler, macOS 14+, Apple Silicon):
+  `make all BLOOD=/path/to/blood` in the native-kit checkout, then point at it
+  with `BNK_BIN` (default `~/src/nk-trial/src/build/bnk`).
+- **Security:** pi has no permission system, and web results are untrusted
+  input (prompt-injection risk). Output is prefixed with an untrusted-content
+  banner, which reduces but does not remove that risk.
 
 ## 1. Install pi
 
@@ -78,6 +107,9 @@ Copy into place (or run `./install.sh`):
 | Repo path | Installs to | What it is |
 |---|---|---|
 | `pi/agent/settings.json` | `~/.pi/agent/settings.json` | Registers the pi-visionizer package |
+| `pi/agent/models.json` | `~/.pi/agent/models.json` | Local `fermion/neutrino-2` provider (1M ctx) |
+| `pi/agent/extensions/websearch.ts` | `~/.pi/agent/extensions/websearch.ts` | `web_search` / `web_fetch` via native-kit |
+| `bin/aioharness` | `~/.local/bin/aioharness` | Start/stop servers, launch pi/claw/hermes |
 | `pi/agent/extensions/tok-per-sec.ts` | `~/.pi/agent/extensions/tok-per-sec.ts` | Footer `⚡ tok/s` live rate + `/toks` command |
 | `muse/nano_serve.py`, `muse/nano_worker.py` | `~/muse/` | **Experimental** nanoattention worker (see below) |
 
@@ -115,6 +147,7 @@ start per request. Kept here for reference / benchmarking.
 
 ## Troubleshooting
 
+- Web tools say "bnk not found" — build native-kit and set `BNK_BIN`.
 - `pi -p` from a bare shell says "No models available" — the
   `muse-inference` provider only exists when launched via
   `muse-inference serve pi` (or with the extension + env var above).
