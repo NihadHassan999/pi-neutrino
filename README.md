@@ -1,4 +1,4 @@
-# pi + Muse Glimmer 1.5 setup
+# pi-neutrino
 
 Run [pi](https://github.com/earendil-works/pi-coding-agent) (the coding agent)
 locally. **pi now runs on Fermion Neutrino-2 (1M context) with web search via
@@ -8,7 +8,8 @@ native-kit** — see [Current setup](#current-setup-neutrino-2--native-kit).
 Claw Code and Hermes harnesses, and its pi recipe is kept below. Images are
 handled by a separate free-tier vision model (see [Vision](#vision)).
 
-Verified on: macOS (Apple Silicon), pi **1.10.0**, muse-inference **0.1.0rc7**.
+Verified on: macOS (Apple Silicon, M5 Pro 48 GB), pi **1.10.0**,
+fermion-research **0.3.28** (Neutrino-2), muse-inference **0.1.0rc7** (Glimmer).
 
 > This repo contains **no secrets, sessions, logs, or model weights**.
 > `auth.json`, `models-store.json`, and `sessions/` are deliberately excluded.
@@ -16,16 +17,17 @@ Verified on: macOS (Apple Silicon), pi **1.10.0**, muse-inference **0.1.0rc7**.
 ## Architecture
 
 ```
-pi (text-only model) ──OpenAI-compatible──▶ muse-inference serve :8000
-                                              └─ ExecuTorch worker (metal-int4-text)
-                                                 Muse-Glimmer-1.5-30B-ExecuTorch
+pi ──OpenAI-compatible──▶ fermion serve neutrino-2 :8001   (1M ctx, no drafter)
+ ├─ web_search / web_fetch ──▶ bnk session (native-kit, hidden WebKit tab)
+ └─ images ──▶ pi-visionizer ──▶ Google Gemini 3.1 Flash Lite (free tier)
 
-images ──▶ pi-visionizer ──▶ Google Gemini 3.1 Flash Lite (free tier)
-         (describe_image tool / context hook)   ~$0.0012/image at list prices
+claw / hermes ──▶ muse-inference serve :8000  (Muse Glimmer 1.5 30B, ExecuTorch)
 ```
 
-The main model is text-only (`input: ["text"]`), so pi-visionizer describes
-images with Gemini and feeds the text back to glimmer.
+Both main models are text-only (`input: ["text"]`), so pi-visionizer describes
+images with Gemini and feeds the text back. The Glimmer sections below
+(install, server, pi recipe) are kept for the Claw/Hermes side and as an
+alternative pi backend.
 
 ## Current setup: Neutrino-2 + native-kit
 
