@@ -1,0 +1,9 @@
+# Secrets / runtime state — never commit
+auth.json
+models-store.json
+sessions/
+*.log
+*.pid
+.venv/
+__pycache__/
+.DS_Store

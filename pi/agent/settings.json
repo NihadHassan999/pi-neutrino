@@ -1,0 +1,6 @@
+{
+  "lastChangelogVersion": "1.10.0",
+  "packages": [
+    "git:github.com/Oyaxira/pi-visionizer"
+  ]
+}
